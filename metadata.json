@@ -1,0 +1,6 @@
+{
+  "name": "Systems Workbench",
+  "description": "Interactive systems-engineering workspace for Git internals, RESP protocol, AOF crash recovery, and LRU eviction with zero-dependency Python implementations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
