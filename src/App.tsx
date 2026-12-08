@@ -12,16 +12,24 @@ import {
   executeRedisCommand,
   purgeExpiredKeys,
 } from './engine/redisEngine';
-import { MYGIT_PYTHON_SOURCE, MINIREDIS_PYTHON_SOURCE } from './data/pythonSources';
+import {
+  MYGIT_PYTHON_SOURCE,
+  MINIREDIS_PYTHON_SOURCE,
+  MINIREDIS_TEST_SOURCE,
+  MINIREDIS_BENCH_SOURCE,
+} from './data/pythonSources';
 import { GitPlumbingTab } from './components/git/GitPlumbingTab';
 import { GitDagTab } from './components/git/GitDagTab';
 import { RedisCliTab } from './components/redis/RedisCliTab';
 import { RedisAofLruTab } from './components/redis/RedisAofLruTab';
+import { RedisProtocolTestsTab } from './components/redis/RedisProtocolTestsTab';
+import { RedisBenchmarkTab } from './components/redis/RedisBenchmarkTab';
 import { CodeViewer } from './components/CodeViewer';
 
 type WorkspaceMode = 'git' | 'redis';
 type GitTab = 'plumbing' | 'dag' | 'source';
-type RedisTab = 'cli' | 'aof-lru' | 'source';
+type RedisTab = 'cli' | 'aof-lru' | 'protocol-tests' | 'benchmarks' | 'source';
+type RedisSourceFile = 'server' | 'tests' | 'bench';
 
 const GIT_TABS: Array<{ id: GitTab; label: string }> = [
   { id: 'plumbing', label: 'Plumbing Terminal' },
@@ -32,13 +40,16 @@ const GIT_TABS: Array<{ id: GitTab; label: string }> = [
 const REDIS_TABS: Array<{ id: RedisTab; label: string }> = [
   { id: 'cli', label: 'CLI, Wire & Keyspace' },
   { id: 'aof-lru', label: 'AOF & LRU Eviction' },
-  { id: 'source', label: 'miniredis.py' },
+  { id: 'protocol-tests', label: 'Protocol & Tests' },
+  { id: 'benchmarks', label: 'Benchmarks & Report' },
+  { id: 'source', label: 'Python Suite' },
 ];
 
 export default function App() {
-  const [mode, setMode] = useState<WorkspaceMode>('git');
+  const [mode, setMode] = useState<WorkspaceMode>('redis');
   const [gitTab, setGitTab] = useState<GitTab>('plumbing');
   const [redisTab, setRedisTab] = useState<RedisTab>('cli');
+  const [redisSourceFile, setRedisSourceFile] = useState<RedisSourceFile>('server');
 
   const [gitState, setGitState] = useState<GitState>(() => createSeededGitState());
   const [redisState, setRedisState] = useState<RedisState>(() => createSeededRedisState());
@@ -292,13 +303,60 @@ export default function App() {
               />
             )}
 
+            {mode === 'redis' && redisTab === 'protocol-tests' && <RedisProtocolTestsTab />}
+
+            {mode === 'redis' && redisTab === 'benchmarks' && <RedisBenchmarkTab />}
+
             {mode === 'redis' && redisTab === 'source' && (
-              <CodeViewer
-                filename="miniredis.py"
-                subtitle="Concurrent TCP server with RESP2 wire framing, TTL, appendonly.aof, and OrderedDict LRU"
-                stdlibModules={['collections.OrderedDict', 'os', 'socket', 'sys', 'threading', 'time']}
-                code={MINIREDIS_PYTHON_SOURCE}
-              />
+              <div className="space-y-4">
+                <div className="inline-flex items-center gap-1 p-1 rounded-xl glass-surface-subtle">
+                  {(
+                    [
+                      { id: 'server', label: 'miniredis.py' },
+                      { id: 'tests', label: 'test_miniredis.py' },
+                      { id: 'bench', label: 'bench_miniredis.py' },
+                    ] as const
+                  ).map((file) => (
+                    <button
+                      key={file.id}
+                      type="button"
+                      onClick={() => setRedisSourceFile(file.id)}
+                      className={`px-3 py-1.5 text-xs font-mono rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                        redisSourceFile === file.id
+                          ? 'bg-white/[0.14] text-white font-medium'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {file.label}
+                    </button>
+                  ))}
+                </div>
+
+                {redisSourceFile === 'server' && (
+                  <CodeViewer
+                    filename="miniredis.py"
+                    subtitle="Concurrent TCP server with RESP2 wire framing, TTL, appendonly.aof, SAVE snapshot, and OrderedDict LRU"
+                    stdlibModules={['collections.OrderedDict', 'os', 'socket', 'sys', 'threading', 'time']}
+                    code={MINIREDIS_PYTHON_SOURCE}
+                  />
+                )}
+                {redisSourceFile === 'tests' && (
+                  <CodeViewer
+                    filename="test_miniredis.py"
+                    subtitle="Automated TCP socket integration tests covering CRUD, TTL, concurrency, AOF replay, BGREWRITEAOF, and LRU/OOM"
+                    stdlibModules={['os', 'socket', 'tempfile', 'threading', 'time', 'unittest']}
+                    code={MINIREDIS_TEST_SOURCE}
+                  />
+                )}
+                {redisSourceFile === 'bench' && (
+                  <CodeViewer
+                    filename="bench_miniredis.py"
+                    subtitle="Multi-client pipelined RESP2 TCP benchmark runner comparing miniredis.py against redis-server"
+                    stdlibModules={['argparse', 'socket', 'statistics', 'threading', 'time']}
+                    code={MINIREDIS_BENCH_SOURCE}
+                  />
+                )}
+              </div>
             )}
           </motion.div>
         </AnimatePresence>

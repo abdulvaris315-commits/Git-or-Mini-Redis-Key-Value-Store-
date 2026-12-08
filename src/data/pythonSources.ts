@@ -394,7 +394,7 @@ class MiniRedisStore:
                 self.data.move_to_end(key)
                 return encode_bulk(self.data[key])
 
-            if cmd == "DEL":
+            if cmd in ("DEL", "DELETE"):
                 removed = 0
                 for key in args[1:]:
                     if key in self.data:
@@ -404,6 +404,10 @@ class MiniRedisStore:
                 if removed and persist:
                     self._append_aof(args)
                 return encode_int(removed)
+
+            if cmd == "SAVE":
+                self.rewrite_aof()
+                return encode_simple("OK")
 
             if cmd == "EXISTS":
                 return encode_int(sum(1 for k in args[1:] if k in self.data))
@@ -506,3 +510,276 @@ if __name__ == "__main__":
     p = int(sys.argv[1]) if len(sys.argv) > 1 else PORT
     serve(HOST, p)
 `;
+
+export const MINIREDIS_TEST_SOURCE = `#!/usr/bin/env python3
+"""Automated integration test suite for miniredis.py over real TCP sockets."""
+
+import os
+import socket
+import tempfile
+import threading
+import time
+import unittest
+
+from miniredis import MiniRedisStore, encode_command, handle_client
+
+
+def read_resp_reply(stream) -> str:
+    line = stream.readline()
+    if not line:
+        return ""
+    prefix = line[:1]
+    body = line[1:-2].decode("utf-8")
+    if prefix in (b"+", b"-", b":"):
+        return f"{prefix.decode()}{body}"
+    if prefix == b"$":
+        length = int(body)
+        if length == -1:
+            return "(nil)"
+        payload = stream.read(length).decode("utf-8")
+        stream.read(2)
+        return payload
+    if prefix == b"*":
+        count = int(body)
+        return "[" + ",".join(read_resp_reply(stream) for _ in range(count)) + "]"
+    return body
+
+
+class RespClient:
+    def __init__(self, host: str, port: int):
+        self.sock = socket.create_connection((host, port), timeout=3.0)
+        self.stream = self.sock.makefile("rb")
+
+    def cmd(self, *args: str) -> str:
+        self.sock.sendall(encode_command(list(args)))
+        return read_resp_reply(self.stream)
+
+    def close(self) -> None:
+        self.stream.close()
+        self.sock.close()
+
+
+class TestMiniRedis(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.aof_path = os.path.join(self.tmpdir.name, "appendonly.aof")
+        self.store = MiniRedisStore(maxmemory=0, policy="allkeys-lru", aof_path=self.aof_path)
+        self.srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(32)
+        self.port = self.srv.getsockname()[1]
+        self.running = True
+        self.thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self.thread.start()
+
+    def _accept_loop(self) -> None:
+        self.srv.settimeout(0.1)
+        while self.running:
+            try:
+                conn, _ = self.srv.accept()
+                threading.Thread(target=handle_client, args=(conn, self.store), daemon=True).start()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    def tearDown(self) -> None:
+        self.running = False
+        self.srv.close()
+        self.tmpdir.cleanup()
+
+    def test_crud_and_exists(self) -> None:
+        c = RespClient("127.0.0.1", self.port)
+        self.assertEqual(c.cmd("PING"), "+PONG")
+        self.assertEqual(c.cmd("SET", "k1", "alpha"), "+OK")
+        self.assertEqual(c.cmd("GET", "k1"), "alpha")
+        self.assertEqual(c.cmd("EXISTS", "k1", "missing"), ":1")
+        self.assertEqual(c.cmd("DELETE", "k1"), ":1")
+        self.assertEqual(c.cmd("GET", "k1"), "(nil)")
+        c.close()
+
+    def test_expiration_and_ttl(self) -> None:
+        c = RespClient("127.0.0.1", self.port)
+        self.assertEqual(c.cmd("SET", "ephemeral", "v", "EX", "1"), "+OK")
+        self.assertIn(c.cmd("TTL", "ephemeral"), (":0", ":1"))
+        time.sleep(1.15)
+        self.assertEqual(c.cmd("GET", "ephemeral"), "(nil)")
+        self.assertEqual(c.cmd("TTL", "ephemeral"), ":-2")
+        c.close()
+
+    def test_concurrent_clients_incr(self) -> None:
+        def worker() -> None:
+            cli = RespClient("127.0.0.1", self.port)
+            for _ in range(50):
+                cli.cmd("INCR", "shared_counter")
+            cli.close()
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        c = RespClient("127.0.0.1", self.port)
+        self.assertEqual(c.cmd("GET", "shared_counter"), "400")
+        c.close()
+
+    def test_aof_crash_recovery_and_rewrite(self) -> None:
+        c = RespClient("127.0.0.1", self.port)
+        for _ in range(5):
+            c.cmd("INCR", "hits")
+        c.cmd("SET", "temp", "drop")
+        c.cmd("DEL", "temp")
+        raw_size_before = os.path.getsize(self.aof_path)
+        c.cmd("BGREWRITEAOF")
+        raw_size_after = os.path.getsize(self.aof_path)
+        self.assertLess(raw_size_after, raw_size_before)
+        c.close()
+
+        recovered = MiniRedisStore(aof_path=self.aof_path)
+        self.assertEqual(recovered.data.get("hits"), "5")
+        self.assertNotIn("temp", recovered.data)
+
+    def test_lru_eviction_and_noeviction_oom(self) -> None:
+        c = RespClient("127.0.0.1", self.port)
+        c.cmd("CONFIG", "SET", "maxmemory", "2")
+        c.cmd("CONFIG", "SET", "maxmemory-policy", "allkeys-lru")
+        c.cmd("SET", "a", "1")
+        c.cmd("SET", "b", "2")
+        c.cmd("GET", "a")  # promote 'a' to MRU; 'b' becomes LRU victim
+        c.cmd("SET", "c", "3")
+        self.assertEqual(c.cmd("GET", "b"), "(nil)")
+        self.assertEqual(c.cmd("GET", "a"), "1")
+
+        c.cmd("CONFIG", "SET", "maxmemory-policy", "noeviction")
+        self.assertTrue(c.cmd("SET", "d", "4").startswith("-OOM"))
+        c.close()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
+`;
+
+export const MINIREDIS_BENCH_SOURCE = `#!/usr/bin/env python3
+"""Reproducible TCP RESP2 benchmark harness for miniredis.py vs redis-server."""
+
+import argparse
+import socket
+import statistics
+import threading
+import time
+
+from miniredis import encode_command
+
+
+def read_one_reply(stream) -> None:
+    line = stream.readline()
+    if line.startswith(b"$"):
+        n = int(line[1:-2])
+        if n >= 0:
+            stream.read(n + 2)
+    elif line.startswith(b"*"):
+        cnt = int(line[1:-2])
+        for _ in range(cnt):
+            read_one_reply(stream)
+
+
+def run_workload(
+    host: str,
+    port: int,
+    workload: str,
+    total_requests: int,
+    clients: int,
+    pipeline: int,
+) -> dict[str, float]:
+    payload = "x" * 64
+    per_client = total_requests // clients
+    latencies_ms: list[float] = []
+    lock = threading.Lock()
+
+    # Warmup keyspace for GET/mixed workloads
+    if workload in ("get", "mixed"):
+        with socket.create_connection((host, port), timeout=5.0) as s:
+            st = s.makefile("rb")
+            for i in range(1000):
+                s.sendall(encode_command(["SET", f"bench:k{i}", payload]))
+                read_one_reply(st)
+
+    def worker(wid: int) -> None:
+        local_lat: list[float] = []
+        with socket.create_connection((host, port), timeout=10.0) as sock:
+            stream = sock.makefile("rb")
+            sent = 0
+            while sent < per_client:
+                batch = min(pipeline, per_client - sent)
+                frames = []
+                for b in range(batch):
+                    idx = (wid * per_client + sent + b) % 1000
+                    if workload == "set":
+                        frames.append(encode_command(["SET", f"bench:k{idx}", payload]))
+                    elif workload == "get":
+                        frames.append(encode_command(["GET", f"bench:k{idx}"]))
+                    elif workload == "incr":
+                        frames.append(encode_command(["INCR", f"bench:cnt:{idx % 16}"]))
+                    else:
+                        if (sent + b) % 5 == 0:
+                            frames.append(encode_command(["SET", f"bench:k{idx}", payload]))
+                        else:
+                            frames.append(encode_command(["GET", f"bench:k{idx}"]))
+                t0 = time.perf_counter()
+                sock.sendall(b"".join(frames))
+                for _ in range(batch):
+                    read_one_reply(stream)
+                dt_ms = (time.perf_counter() - t0) * 1000.0
+                local_lat.append(dt_ms / batch)
+                sent += batch
+        with lock:
+            latencies_ms.extend(local_lat)
+
+    t_start = time.perf_counter()
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(clients)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    elapsed = time.perf_counter() - t_start
+
+    latencies_ms.sort()
+    p50 = statistics.median(latencies_ms)
+    p99 = latencies_ms[min(len(latencies_ms) - 1, int(len(latencies_ms) * 0.99))]
+    return {
+        "ops_sec": total_requests / elapsed,
+        "p50_ms": p50,
+        "p99_ms": p99,
+        "elapsed_s": elapsed,
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Benchmark miniredis.py and/or redis-server")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--miniredis-port", type=int, default=6380)
+    ap.add_argument("--redis-port", type=int, default=6379)
+    ap.add_argument("--requests", type=int, default=50000)
+    ap.add_argument("--clients", type=int, default=16)
+    ap.add_argument("--pipeline", type=int, default=1)
+    args = ap.parse_args()
+
+    print(f"| Workload | Target | ops/sec | p50 (ms) | p99 (ms) |")
+    print(f"| --- | --- | ---: | ---: | ---: |")
+    for wl in ("set", "get", "mixed", "incr"):
+        for label, port in (("miniredis.py", args.miniredis_port), ("redis-server", args.redis_port)):
+            try:
+                res = run_workload(args.host, port, wl, args.requests, args.clients, args.pipeline)
+                print(
+                    f"| {wl.upper()} (c={args.clients}, P={args.pipeline}) | {label} | "
+                    f"{res['ops_sec']:,.0f} | {res['p50_ms']:.3f} | {res['p99_ms']:.3f} |"
+                )
+            except OSError as exc:
+                print(f"| {wl.upper()} | {label} | unavailable ({exc}) | - | - |")
+
+
+if __name__ == "__main__":
+    main()
+`;
+

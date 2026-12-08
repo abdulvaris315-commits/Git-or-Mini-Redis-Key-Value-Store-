@@ -335,7 +335,8 @@ export function executeRedisCommand(
       break;
     }
 
-    case 'DEL': {
+    case 'DEL':
+    case 'DELETE': {
       if (args.length < 2) {
         responseResp = encodeError("ERR wrong number of arguments for 'del' command");
         humanReply = "(error) ERR wrong number of arguments for 'del' command";
@@ -353,6 +354,13 @@ export function executeRedisCommand(
       responseResp = encodeInteger(removed);
       humanReply = `(integer) ${removed}`;
       mutating = removed > 0;
+      break;
+    }
+
+    case 'SAVE': {
+      const keyCount = Object.keys(nextStore).length;
+      responseResp = encodeSimpleString('OK');
+      humanReply = `OK (snapshot written: ${keyCount} keys)`;
       break;
     }
 
